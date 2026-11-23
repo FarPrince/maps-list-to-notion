@@ -7,16 +7,19 @@ import threading
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import Property, QObject, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QFontDatabase, QGuiApplication, QIcon
+from PySide6.QtCore import Property, QFileSystemWatcher, QObject, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QFontDatabase, QGuiApplication, QIcon, QPalette
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow  # noqa: F401 — so root objects come back as QQuickWindow
 
 import maps
 import place_details
+import schedule
+import theme
+import config
 from config import Config, ListEntry
 from notion import MANAGED, Client, NotionDB, NotionError, parse_database_id
-from sync import Cancelled, Syncer
+from sync import Cancelled, MassMismatch, Syncer, tag_name
 
 HERE = Path(__file__).resolve().parent
 APP_ID = "io.github.farprince.MapsNotionBackup"
@@ -24,6 +27,7 @@ APP_ID = "io.github.farprince.MapsNotionBackup"
 
 class Backend(QObject):
     changed = Signal()
+    schemeChanged = Signal()
     logChanged = Signal()
     progressChanged = Signal()
     # emitted from worker threads; Qt queues them onto the GUI thread
@@ -42,9 +46,61 @@ class Backend(QObject):
         self._conn_ok = False
         self._has_token = bool(self.cfg.get_token())
         self._cancel = threading.Event()
+        self._mismatch = None        # a MassMismatch the user may confirm by syncing again
         self._log.connect(self._append)
         self._progress.connect(self._set_progress)
         self._done.connect(self._finish)
+        # Follow the KDE accent color live: kdeglobals is rewritten (replaced) when it changes, so watch its folder.
+        self._scheme = self._make_scheme()
+        self._watch = QFileSystemWatcher([str(theme.KDEGLOBALS.parent)])
+        if theme.KDEGLOBALS.exists():
+            self._watch.addPath(str(theme.KDEGLOBALS))
+        self._watch.directoryChanged.connect(self._refresh_scheme)
+        self._watch.fileChanged.connect(self._refresh_scheme)
+        # The automatic sync writes the config too: reload it when it changes on disk.
+        self._cfg_watch = QFileSystemWatcher([str(config.PATH.parent)])
+        self._cfg_watch.directoryChanged.connect(self._reload_config)
+        self._cfg_mtime = self._config_mtime()
+        self._sched = ""
+        if self.cfg.auto_interval != "off":
+            self._sched = schedule.install(self.cfg)     # rewrites the unit, in case the app folder moved
+
+    @staticmethod
+    def _config_mtime() -> float:
+        try:
+            return config.PATH.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def _reload_config(self, *_):
+        # A running sync keeps its own copy and saves only what it owns, so reloading meanwhile is safe.
+        m = self._config_mtime()
+        if m == self._cfg_mtime:
+            return
+        self._reload()
+
+    def _reload(self):
+        self.cfg = Config.load()
+        self._cfg_mtime = self._config_mtime()
+        self.changed.emit()
+
+    def _edit(self, change):
+        """Changes settings through a locked read-modify-write, so the automatic sync's saves aren't lost."""
+        self.cfg = config.edit(change)
+        self._cfg_mtime = self._config_mtime()
+        self.changed.emit()
+
+    def _make_scheme(self) -> str:
+        pal = QGuiApplication.palette().color(QPalette.ColorRole.Accent)
+        return theme.scheme_json((pal.red(), pal.green(), pal.blue()))
+
+    def _refresh_scheme(self, *_):
+        if theme.KDEGLOBALS.exists() and str(theme.KDEGLOBALS) not in self._watch.files():
+            self._watch.addPath(str(theme.KDEGLOBALS))
+        new = self._make_scheme()
+        if new != self._scheme:
+            self._scheme = new
+            self.schemeChanged.emit()
 
     # --- properties ----------------------------------------------------------------------
     def _lists(self):
@@ -62,6 +118,23 @@ class Backend(QObject):
     status = Property(str, lambda s: s._status, notify=progressChanged)
     progress = Property(float, lambda s: s._progress_v, notify=progressChanged)
     log = Property(str, lambda s: s._log_text, notify=logChanged)
+    scheme = Property(str, lambda s: s._scheme, notify=schemeChanged)
+    autoInterval = Property(str, lambda s: s.cfg.auto_interval, notify=changed)
+    autoAcOnly = Property(bool, lambda s: s.cfg.auto_ac_only, notify=changed)
+    autoTime = Property(str, lambda s: "%02d:%02d" % schedule.at_time(s.cfg), notify=changed)
+    autoDay = Property(str, lambda s: str(s.cfg.auto_day % 7), notify=changed)
+    autoStatus = Property(str, lambda s: s._auto_status(), notify=changed)
+    canSchedule = Property(bool, lambda s: schedule.available(), notify=changed)
+
+    def _auto_status(self) -> str:
+        if self._sched.startswith("⚠"):
+            return self._sched
+        if self.cfg.auto_interval == "off":
+            return ""
+        when = schedule.describe(self.cfg)
+        last = self.cfg.last_auto_result
+        last = ("Last automatic sync: " + last) if last else "No automatic sync has run yet."
+        return f"{when}. {last}" if when else last
 
     # --- plumbing ------------------------------------------------------------------------
     @Slot(str)
@@ -82,8 +155,7 @@ class Backend(QObject):
             self._conn = msg
         elif msg:
             self._set_progress(msg, 1 if kind == "ok" else 0)
-        self.cfg.save()
-        self.changed.emit()
+        self._reload()          # pick up what the work saved
 
     def _run(self, name, fn):
         if self._busy:
@@ -95,6 +167,10 @@ class Backend(QObject):
         def work():
             try:
                 fn()
+            except MassMismatch as e:
+                self._mismatch = e.signature
+                self._log.emit(f"⚠ {e}")
+                self._done.emit("err", f"⚠ {e}")
             except Cancelled:
                 self._log.emit("Stopped.")
                 self._done.emit("err", "Stopped")
@@ -117,10 +193,13 @@ class Backend(QObject):
         def fn():
             self._progress.emit("Reading the list…", -1)
             ml = maps.fetch_list(url)
-            if any(e.id == ml.id for e in self.cfg.lists):
-                raise maps.MapsError(f"“{ml.title}” is already in your lists")
-            self.cfg.lists.append(ListEntry(url=url, id=ml.id, title=ml.title.replace(",", " ").strip(),
-                                            count=len(ml.places)))
+
+            def add(c):
+                if any(e.id == ml.id or e.url == url for e in c.lists):
+                    raise maps.MapsError(f"“{ml.title}” is already in your lists")
+                c.lists.append(ListEntry(url=url, id=ml.id, title=tag_name(ml.title), count=len(ml.places)))
+
+            config.edit(add)
             self._log.emit(f"Added “{ml.title}” ({len(ml.places)} places)")
             self._done.emit("ok", f"Added “{ml.title}”")
 
@@ -129,11 +208,15 @@ class Backend(QObject):
     @Slot(int)
     def removeList(self, i):
         if 0 <= i < len(self.cfg.lists) and not self._busy:
-            gone = self.cfg.lists.pop(i)
-            # its rows are cleaned up on the next sync
-            self.cfg.removed_tags += [t for t in [gone.title, *gone.old_titles] if t]
-            self.cfg.save()
-            self.changed.emit()
+            url = self.cfg.lists[i].url
+
+            def remove(c):
+                for gone in [e for e in c.lists if e.url == url]:
+                    c.lists.remove(gone)
+                    # its rows are cleaned up on the next sync
+                    c.removed_tags += [t for t in [gone.title, *gone.old_titles] if t and t not in c.removed_tags]
+
+            self._edit(remove)
 
     # --- notion --------------------------------------------------------------------------
     @Slot(str, str)
@@ -146,13 +229,17 @@ class Backend(QObject):
                 self._conn, self._conn_ok = f"⚠ {e}", False
                 self.changed.emit()
                 return
-            self.cfg.database = database
+            self._edit(lambda c: setattr(c, "database", database))
         if token.strip():
-            where = self.cfg.set_token(token)
+            try:
+                where = self.cfg.set_token(token)
+            except RuntimeError as e:
+                self._conn, self._conn_ok = f"⚠ {e}", False
+                self.changed.emit()
+                return
             self._has_token = True
             self._append(f"Token saved in the {where}")
-        self.cfg.save()
-        self.changed.emit()
+            self._reload()
         self.testConnection()
 
     @Slot()
@@ -178,11 +265,31 @@ class Backend(QObject):
         self._run("test", fn)
 
     # --- details -------------------------------------------------------------------------
+    # --- automatic sync ------------------------------------------------------------------
+    @Slot(str)
+    def setAutoInterval(self, interval):
+        self._reschedule("auto_interval", interval if interval in schedule.INTERVALS else "off")
+
+    @Slot(str)
+    def setAutoTime(self, hhmm):
+        self._reschedule("auto_time", "%02d:%02d" % schedule.at_time(Config(auto_time=hhmm)))
+
+    @Slot(str)
+    def setAutoDay(self, day):
+        self._reschedule("auto_day", int(day) % 7 if day.isdigit() else 0)
+
+    def _reschedule(self, key, value):
+        self._edit(lambda c: setattr(c, key, value))
+        self._sched = schedule.install(self.cfg)
+        self.changed.emit()
+
+    @Slot(bool)
+    def setAutoAcOnly(self, on):
+        self._edit(lambda c: setattr(c, "auto_ac_only", on))
+
     @Slot(bool)
     def setFetchDetails(self, on):
-        self.cfg.fetch_details = on
-        self.cfg.save()
-        self.changed.emit()
+        self._edit(lambda c: setattr(c, "fetch_details", on))
 
     @Slot()
     def installMoli(self):
@@ -195,7 +302,8 @@ class Backend(QObject):
     # --- sync ----------------------------------------------------------------------------
     def _sync(self, dry):
         def fn():
-            s = Syncer(self.cfg, self._log.emit, self._progress.emit, self._cancel)
+            allow, self._mismatch = (self._mismatch if not dry else None), None
+            s = Syncer(self.cfg, self._log.emit, self._progress.emit, self._cancel, allow_mismatch=allow)
             plan = s.run(dry)
             self._done.emit("ok", ("Dry run: " if dry else "Synced: ") + plan.summary())
 
@@ -215,13 +323,18 @@ class Backend(QObject):
 
 
 def main():
+    if "--auto" in sys.argv:                # run by the systemd timer, no window
+        sys.exit(schedule.run_auto())
     shot = None
     if "--screenshot" in sys.argv:          # off-screen check: --screenshot /path/prefix
         shot = sys.argv[sys.argv.index("--screenshot") + 1]
     QGuiApplication.setApplicationName("Maps to Notion")
     QGuiApplication.setDesktopFileName(APP_ID)
     app = QGuiApplication(sys.argv)
-    app.setWindowIcon(QIcon.fromTheme("map", QIcon.fromTheme("folder-cloud")))
+    icon = QIcon()
+    for png in (HERE / "icons").glob("*.png"):
+        icon.addFile(str(png))
+    app.setWindowIcon(icon)
     QFontDatabase.addApplicationFont(str(HERE / "fonts/MaterialIconsRound-Regular.otf"))
     backend = Backend()
     engine = QQmlApplicationEngine()
@@ -233,14 +346,13 @@ def main():
     if shot:
         win = engine.rootObjects()[0]
         pages = ["lists", "notion", "sync"]
-        state = {"i": 0, "dark": False}
+        state = {"i": 0}
 
         def step():
-            if state["i"] < len(pages) * 2:
-                dark, page = divmod(state["i"], len(pages))
-                win.setProperty("dark", bool(dark))
+            if state["i"] < len(pages):
+                page = state["i"]
                 win.setProperty("page", pages[page])
-                QTimer.singleShot(900, lambda: grab(f"{shot}-{pages[page]}-{'dark' if dark else 'light'}.png"))
+                QTimer.singleShot(900, lambda: grab(f"{shot}-{pages[page]}.png"))
             else:
                 app.quit()
 

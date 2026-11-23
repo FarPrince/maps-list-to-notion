@@ -1,43 +1,33 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
-import QtCore
 import M3E
-import "schemes.js" as Schemes
 
 Window {
     id: win
     required property QtObject backend
     width: 1040
     height: 720
-    minimumWidth: 760
-    minimumHeight: 560
+    minimumWidth: 520
+    minimumHeight: 420
     visible: true
     title: "Maps to Notion"
     color: cs.surface
 
     readonly property Scheme cs: Theme.scheme
     property string page: "lists"
-    property bool dark: Qt.styleHints.colorScheme === Qt.ColorScheme.Dark
-    property string seed: "teal"
-    readonly property var seedNames: ["teal", "violet", "rose", "amber"]
     readonly property bool busy: backend.busy !== ""
 
-    function apply() { Theme.schemeJson = JSON.stringify(Schemes[seed][dark ? "dark" : "light"]) }
-    onSeedChanged: apply()
-    onDarkChanged: apply()
-    Component.onCompleted: {
-        Theme.iconFamily = "Material Icons Round"
-        apply()
-    }
-    Settings { property alias seed: win.seed }
+    // Always dark, colored from the KDE accent (theme.py); follows accent changes live.
+    Binding { target: Theme; property: "schemeJson"; value: win.backend.scheme }
+    Component.onCompleted: Theme.iconFamily = "Material Icons Round"
 
     // icon code points (Material Icons Round, bundled in fonts/)
     readonly property var ic: ({
         add: "", map: "", place: "", link: "", key: "", storage: "",
         sync: "", preview: "", stop: "", del: "", check: "", error: "",
         download: "", dark: "", light: "", palette: "", bookmarks: "",
-        info: "", travel: "", table: "", warning: ""
+        info: "", travel: "", schedule: "", table: "", warning: ""
     })
 
     Rectangle { anchors.fill: parent; color: win.cs.surface }   // grabWindow doesn't include the window color
@@ -91,7 +81,7 @@ Window {
                 anchors.horizontalCenter: parent.horizontalCenter
                 width: 56; height: 56; radius: Theme.lg
                 color: win.cs.primaryContainer
-                Icon { anchors.centerIn: parent; icon: win.ic.travel; size: 28; color: win.cs.fgPrimaryContainer }
+                Icon { anchors.centerIn: parent; icon: win.ic.place; size: 28; color: win.cs.fgPrimaryContainer }
             }
             Item { width: 1; height: 18 }
             Repeater {
@@ -127,21 +117,6 @@ Window {
                 }
             }
         }
-        Column {
-            anchors.bottom: parent.bottom
-            anchors.bottomMargin: 20
-            anchors.horizontalCenter: parent.horizontalCenter
-            spacing: 8
-            IconButton {
-                icon: win.ic.palette; tip: "Change colors"
-                onClicked: win.seed = win.seedNames[(win.seedNames.indexOf(win.seed) + 1) % win.seedNames.length]
-            }
-            IconButton {
-                objectName: "darkToggle"
-                icon: win.dark ? win.ic.light : win.ic.dark; tip: win.dark ? "Light theme" : "Dark theme"
-                onClicked: win.dark = !win.dark
-            }
-        }
     }
 
     // ── pages ──
@@ -159,15 +134,17 @@ Window {
             Flickable {
                 id: flick
                 anchors.fill: parent
-                contentHeight: loader.height + 80
+                contentHeight: loader.height + 2 * loader.y
                 boundsBehavior: Flickable.StopAtBounds
                 clip: true
                 ScrollBar.vertical: ScrollBar {}
                 WheelScroll { view: flick }
                 Loader {
                     id: loader
-                    x: 48; y: 44
-                    width: Math.min(flick.width - 96, 760)
+                    // fills the window, with narrower margins on small windows
+                    readonly property real margin: flick.width < 720 ? 24 : 48
+                    x: margin; y: flick.width < 720 ? 28 : 44
+                    width: flick.width - 2 * margin
                     sourceComponent: win.pageComponent(win.page)
                 }
             }
@@ -387,7 +364,132 @@ Window {
                     }
                 }
             }
-            Row {
+            Panel {
+                visible: win.backend.canSchedule
+                Column {
+                    width: parent.width
+                    spacing: 14
+                    Item {
+                        width: parent.width
+                        height: Math.max(48, autoCol.implicitHeight)
+                        Badge { icon: win.ic.schedule }
+                        Column {
+                            id: autoCol
+                            x: 62
+                            width: parent.width - 62
+                            spacing: 4
+                            Text { text: "Automatic sync"; color: win.cs.fgSurface; font.pixelSize: Theme.titleMedium; font.weight: Font.Bold }
+                            Body {
+                                width: parent.width
+                                text: "Syncs in the background, even when this window is closed. If a sync can't run (offline, on battery or an error), it's tried again an hour later."
+                            }
+                        }
+                    }
+                    Flow {
+                        x: 62
+                        width: parent.width - 62
+                        spacing: 16
+                        ConnectedButtonGroup {
+                            segments: [{ value: "off", label: "Off" }, { value: "hourly", label: "Hourly" },
+                                       { value: "daily", label: "Daily" }, { value: "weekly", label: "Weekly" }]
+                            selected: win.backend.autoInterval
+                            onChanged: (v) => win.backend.setAutoInterval(v)
+                        }
+                        ConnectedButtonGroup {
+                            visible: win.backend.autoInterval === "weekly"
+                            segments: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d, i) => ({ value: String(i), label: d }))
+                            selected: win.backend.autoDay
+                            onChanged: (v) => win.backend.setAutoDay(v)
+                        }
+                        PillButton {
+                            id: timeButton
+                            visible: win.backend.autoInterval === "daily" || win.backend.autoInterval === "weekly"
+                            kind: "outlined"; h: 44
+                            icon: win.ic.schedule; text: "at " + win.backend.autoTime
+                            onClicked: timePicker.open()
+                            Popup {
+                                id: timePicker
+                                objectName: "timePicker"
+                                margins: 12          // stay inside the window (it moves up when there is no room below)
+                                y: timeButton.height + 6
+                                padding: 16
+                                readonly property int hour: parseInt(win.backend.autoTime.split(":")[0])
+                                readonly property string minute: win.backend.autoTime.split(":")[1]
+                                function pick(h, m) {
+                                    win.backend.setAutoTime((h < 10 ? "0" : "") + h + ":" + m)
+                                }
+                                background: Rectangle { radius: Theme.xl; color: win.cs.surfaceContainerHigh }
+                                contentItem: Column {
+                                    spacing: 12
+                                    Text { text: "Hour"; color: win.cs.fgSurfaceVariant; font.pixelSize: Theme.bodySmall + 1 }
+                                    Grid {
+                                        columns: 6
+                                        spacing: 6
+                                        Repeater {
+                                            model: 24
+                                            delegate: Rectangle {
+                                                id: hourCell
+                                                required property int index
+                                                readonly property bool on: index === timePicker.hour
+                                                width: 48; height: 40
+                                                radius: on ? Theme.md : height / 2
+                                                color: on ? win.cs.primary : "transparent"
+                                                Behavior on radius { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    text: (hourCell.index < 10 ? "0" : "") + hourCell.index
+                                                    color: hourCell.on ? win.cs.fgPrimary : win.cs.fgSurface
+                                                    font.pixelSize: Theme.body
+                                                }
+                                                StateLayer { tint: win.cs.fgSurface; hovered: hourArea.containsMouse; pressed: hourArea.pressed }
+                                                MouseArea {
+                                                    id: hourArea
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: timePicker.pick(hourCell.index, timePicker.minute)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Text { text: "Minute"; color: win.cs.fgSurfaceVariant; font.pixelSize: Theme.bodySmall + 1 }
+                                    ConnectedButtonGroup {
+                                        segments: ["00", "15", "30", "45"].map((m) => ({ value: m, label: ":" + m }))
+                                        selected: timePicker.minute
+                                        onChanged: (v) => timePicker.pick(timePicker.hour, v)
+                                    }
+                                }
+                            }
+                        }
+                        Row {
+                            spacing: 12
+                            height: 44
+                            opacity: win.backend.autoInterval === "off" ? .5 : 1
+                            MSwitch {
+                                anchors.verticalCenter: parent.verticalCenter
+                                checked: win.backend.autoAcOnly
+                                onToggled: (on) => win.backend.setAutoAcOnly(on)
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: "Only when plugged in"
+                                color: win.cs.fgSurface; font.pixelSize: Theme.body
+                            }
+                        }
+                    }
+                    Text {
+                        visible: text !== ""
+                        x: 62
+                        width: parent.width - 62
+                        wrapMode: Text.Wrap
+                        text: win.backend.autoStatus.replace(/^⚠ /, "")
+                        color: win.backend.autoStatus.indexOf("⚠") >= 0 ? win.cs.error : win.cs.fgSurfaceVariant
+                        font.pixelSize: Theme.bodySmall + 1
+                    }
+                }
+            }
+            Flow {
+                width: parent.width
                 spacing: 12
                 PillButton {
                     kind: "outlined"; h: 52
@@ -422,6 +524,8 @@ Window {
                         color: win.backend.status.startsWith("⚠") ? win.cs.error : win.cs.primary
                     }
                     Text {
+                        width: Math.min(implicitWidth, parent.parent.width - 40)
+                        wrapMode: Text.Wrap
                         text: win.backend.status.replace(/^⚠ /, "")
                         color: win.cs.fgSurface; font.pixelSize: Theme.body + 1; font.weight: Font.DemiBold
                         anchors.verticalCenter: parent.verticalCenter
@@ -442,10 +546,10 @@ Window {
                     Rectangle { visible: parent.a > 4; width: parent.a - 4; height: 6; radius: 3; color: win.cs.secondaryContainer }
                 }
             }
-            // log
+            // log: fills the rest of the window
             Rectangle {
                 width: parent.width
-                height: 300
+                height: Math.max(240, flick.height - y - 2 * loader.y)
                 radius: Theme.xl
                 color: win.cs.surfaceContainerLow
                 Text {

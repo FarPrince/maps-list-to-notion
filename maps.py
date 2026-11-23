@@ -24,7 +24,7 @@ class MapsError(Exception):
 
 @dataclass
 class Place:
-    cid: str              # unsigned decimal CID, the stable key
+    cid: str              # unsigned decimal CID, the stable key; "pin:<lat>,<lng>" for a dropped pin
     name: str
     note: str
     address: str
@@ -36,8 +36,23 @@ class Place:
     details_ok: bool = False      # True once Google's place page was read (Description/Category valid)
 
     @property
+    def is_pin(self) -> bool:
+        return self.cid.startswith("pin:")
+
+    @property
     def link(self) -> str:
+        if self.is_pin:
+            return f"https://www.google.com/maps?q={self.cid[4:]}"
         return f"https://www.google.com/maps?cid={self.cid}"
+
+
+def key_from_link(link: str) -> str:
+    """The place key a row's Link stands for (see Place.link), or "" for links the app didn't write."""
+    m = re.search(r"maps\?cid=(\d+)$", link or "")
+    if m:
+        return m.group(1)
+    m = re.search(r"maps\?q=(-?[\d.]+,-?[\d.]+)$", link or "")
+    return f"pin:{m.group(1)}" if m else ""
 
 
 @dataclass
@@ -91,8 +106,9 @@ def _at(seq, *path, default=None):
     return default if seq is None else seq
 
 
-def fetch_list(link: str) -> MapsList:
-    list_id = resolve_list_id(link)
+def fetch_list(link: str, list_id: str | None = None) -> MapsList:
+    """Pass the list id when it's known, to skip resolving the share link again."""
+    list_id = list_id or resolve_list_id(link)
     _, body = _get(LIST_URL.format(id=urllib.parse.quote(list_id), limit=LIMIT))
     body = body.lstrip()
     if body.startswith(")]}'"):
@@ -105,17 +121,26 @@ def fetch_list(link: str) -> MapsList:
     if not isinstance(meta, list) or len(meta) < 5:
         raise MapsError(f"List {list_id} not found or not shared")
     title = _at(meta, 4, default="") or "Untitled list"
+    items = _at(meta, 8, default=[]) or []
+    if len(items) >= LIMIT:
+        # The reply may be cut off; treat the list as unreadable so its missing places aren't deleted.
+        raise MapsError(f"“{title}” has {LIMIT} or more places, more than the app can read at once")
     places: list[Place] = []
-    for it in _at(meta, 8, default=[]) or []:
+    for it in items:
         cid = _cid(_at(it, 1, 6))
         name = _at(it, 2, default="")
+        lat, lng = _at(it, 1, 5, 2), _at(it, 1, 5, 3)
+        if not cid and isinstance(lat, (int, float)) and isinstance(lng, (int, float)):
+            # A dropped pin: a spot on the map with no Google place, so it's keyed by its coordinates.
+            cid = f"pin:{lat:.6f},{lng:.6f}"
+            name = name or f"{lat:.6f}, {lng:.6f}"
         if not cid or not name:
             continue
         places.append(Place(
             cid=cid, name=name,
             note=_at(it, 3, default="") or "",
             address=_at(it, 1, 4, default="") or "",
-            lat=_at(it, 1, 5, 2), lng=_at(it, 1, 5, 3),
+            lat=lat, lng=lng,
             tags={title},
         ))
     return MapsList(id=list_id, title=title, url=link, places=places)

@@ -5,6 +5,7 @@ change or trash a page whose parent is anything else.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import threading
@@ -19,6 +20,10 @@ TEXT_LIMIT = 2000
 
 class NotionError(Exception):
     pass
+
+
+class NotionAmbiguous(NotionError):
+    """The request may or may not have been carried out."""
 
 
 def parse_database_id(link: str) -> str:
@@ -41,7 +46,10 @@ class Client:
         self._lock = threading.Lock()
         self._last = 0.0
 
-    def request(self, method: str, path: str, body: dict | None = None) -> dict:
+    def request(self, method: str, path: str, body: dict | None = None, retry_unsafe: bool = True) -> dict:
+        """Retries rate limits, server errors and network drops. With retry_unsafe=False (page creates) only
+        429s are retried: a 5xx or dropped connection may come after Notion did the work, so the caller
+        gets NotionAmbiguous and checks before trying again."""
         data = json.dumps(body).encode() if body is not None else None
         for attempt in range(6):
             with self._lock:  # ~3 requests per second, Notion's average limit
@@ -58,12 +66,21 @@ class Client:
                 with urllib.request.urlopen(req, timeout=60) as r:
                     return json.load(r)
             except urllib.error.HTTPError as e:
-                if e.code in (429, 500, 502, 503, 504) and attempt < 5:
-                    time.sleep(float(e.headers.get("Retry-After") or 2 ** attempt))
+                # 429 (rate limit) and 409 (conflicting edit) mean nothing was done, so they're always safe to retry
+                transient = e.code in (409, 429, 500, 502, 503, 504)
+                safe = e.code in (409, 429)
+                if transient and attempt < 5 and (safe or retry_unsafe):
+                    try:
+                        delay = float(e.headers.get("Retry-After") or 2 ** attempt)
+                    except ValueError:
+                        delay = 2 ** attempt
+                    time.sleep(min(delay, 60))
                     continue
+                if transient and not safe and not retry_unsafe:
+                    raise NotionAmbiguous(f"Notion error {e.code}") from e
                 try:
                     msg = json.load(e).get("message", "")
-                except ValueError:
+                except (ValueError, OSError, http.client.HTTPException):
                     msg = ""
                 if e.code == 401:
                     raise NotionError("Notion rejected the token (401). Check the integration secret.") from e
@@ -71,11 +88,15 @@ class Client:
                     raise NotionError("Notion can't see that database (404). Share it with the integration: "
                                       "database ⋯ menu → Connections → add your integration.") from e
                 raise NotionError(f"Notion error {e.code}: {msg}") from e
-            except urllib.error.URLError as e:
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as e:
+                # URLError covers failed connects; the others are drops and timeouts while reading the reply.
+                reason = getattr(e, "reason", None) or e
+                if not retry_unsafe:
+                    raise NotionAmbiguous(f"Couldn't reach Notion: {reason}") from e
                 if attempt < 5:
                     time.sleep(2 ** attempt)
                     continue
-                raise NotionError(f"Couldn't reach Notion: {e.reason}") from e
+                raise NotionError(f"Couldn't reach Notion: {reason}") from e
         raise NotionError("Notion kept rate-limiting; try again later")
 
 
@@ -149,10 +170,23 @@ class NotionDB:
             raise NotionError(f"Refusing to touch page {page.get('id')}: it isn't in the backup database")
 
     def create(self, properties: dict) -> dict:
-        return self.c.request("POST", "/pages", {
-            "parent": {"type": "data_source_id", "data_source_id": self.data_source_id},
-            "properties": properties,
-        })
+        """Creates a page. If the reply is lost, it looks for the page by its Link before trying again,
+        so a flaky connection doesn't leave duplicate rows."""
+        body = {"parent": {"type": "data_source_id", "data_source_id": self.data_source_id},
+                "properties": properties}
+        link = (properties.get("Link") or {}).get("url")
+        for attempt in range(3):
+            try:
+                return self.c.request("POST", "/pages", body, retry_unsafe=False)
+            except NotionAmbiguous:
+                if attempt == 2 or not link:
+                    raise
+                time.sleep(3 * (attempt + 1))
+                found = self.c.request("POST", f"/data_sources/{self.data_source_id}/query", {
+                    "filter": {"property": "Link", "url": {"equals": link}}, "page_size": 1})["results"]
+                if found:
+                    return found[0]
+        raise NotionError("unreachable")
 
     def update(self, page: dict, properties: dict) -> dict:
         self._own(page)

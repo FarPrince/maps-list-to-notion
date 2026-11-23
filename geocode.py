@@ -35,5 +35,9 @@ def reverse(lat: float, lng: float) -> str:
     return addr
 
 
+def reload():
+    _cache.reload()
+
+
 def save():
     _cache.save()

@@ -5,12 +5,15 @@ Best effort: if moli is missing or the page changes, callers get None and carry 
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import platform
 import re
 import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 from dataclasses import dataclass
@@ -41,7 +44,12 @@ EXTRACT = r"""
 })()
 """
 CACHE_VERSION = 3
+DAY = 86400
+DETAILS_TTL_DAYS = 90
+MISS_RETRY_DAYS = 7
 _cache = JsonCache(CACHE_DIR / "places.json")
+_stats = {"ok": 0, "miss": 0}
+_stats_lock = threading.Lock()
 
 
 @dataclass
@@ -59,19 +67,34 @@ def find_moli() -> Path | None:
     return found[-1] if found else None
 
 
+# A fixed moli release, checked against its SHA-256, so a new (or tampered) release is never run unseen and
+# a changed command line can't silently break the lookups. Bump both together after testing a new version.
+MOLI_VERSION = "v1.1.27"
+MOLI_SHA256 = {
+    "x86_64": "2ede138ca107f16313183be06ef137c0760eaeb83598570d7f4a4263595cd1a6",
+    "aarch64": "f33ce375155f36beea672f9f45785a09ab8913c69955b166c7a479712b8456ad",
+}
+
+
 def install_moli(progress=lambda msg: None) -> Path:
-    """Download the latest moli release for Linux x86_64 into the app's data dir."""
-    api = "https://api.github.com/repos/lexmount/moli/releases/latest"
-    req = urllib.request.Request(api, headers={"Accept": "application/vnd.github+json",
-                                               "User-Agent": "maps-notion-backup"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        rel = json.load(r)
-    asset = next(a for a in rel["assets"] if a["name"] == "moli-x86_64-unknown-linux-gnu.tar.gz")
-    progress(f"Downloading moli {rel['tag_name']} ({asset['size'] // 1_000_000} MB)…")
+    """Download the pinned moli release into the app's data dir and verify it."""
+    arch = platform.machine()
+    if arch not in MOLI_SHA256:
+        raise RuntimeError(f"moli has no Linux build for {arch}")
+    name = f"moli-{arch}-unknown-linux-gnu.tar.gz"
+    url = f"https://github.com/lexmount/moli/releases/download/{MOLI_VERSION}/{name}"
+    progress(f"Downloading moli {MOLI_VERSION}…")
     dest = BIN_DIR / "moli"
     with tempfile.TemporaryDirectory(dir=BIN_DIR) as tmp:
-        tgz = Path(tmp) / asset["name"]
-        urllib.request.urlretrieve(asset["browser_download_url"], tgz)
+        tgz = Path(tmp) / name
+        h = hashlib.sha256()
+        req = urllib.request.Request(url, headers={"User-Agent": "maps-notion-backup"})
+        with urllib.request.urlopen(req, timeout=60) as r, open(tgz, "wb") as f:
+            while chunk := r.read(1 << 16):
+                h.update(chunk)
+                f.write(chunk)
+        if h.hexdigest() != MOLI_SHA256[arch]:
+            raise RuntimeError("The moli download doesn't match its expected checksum, so it wasn't installed")
         out = Path(tmp) / "x"
         with tarfile.open(tgz) as tf:
             tf.extractall(out, filter="data")
@@ -90,11 +113,9 @@ def _clean(summary: str) -> str:
     return "" if summary.lower().startswith("report a problem") else summary
 
 
-def fetch(cid: str, moli: Path, timeout: float = 45) -> Details | None:
-    hit = _cache.get(cid)
-    if hit and hit.get("v") == CACHE_VERSION:
-        return Details(hit["description"], hit["category"], hit["address"])
+def _lookup(cid: str, moli: Path, timeout: float) -> Details | None:
     url = f"https://www.google.com/maps?cid={cid}&hl=en&gl=us"
+    data = None
     for attempt in range(2):
         try:
             out = subprocess.run(
@@ -107,13 +128,63 @@ def fetch(cid: str, moli: Path, timeout: float = 45) -> Details | None:
             if attempt:
                 return None
             time.sleep(2)
-    if not data.get("name"):
+    if not isinstance(data, dict) or not data.get("name"):
         return None
-    category = data.get("category", "").rstrip("·").strip()
-    address = data.get("address", "")
-    d = Details(_clean(data.get("summary", "")), category, address)
-    _cache.set(cid, {"v": CACHE_VERSION, **d.__dict__})
-    return d
+    category = str(data.get("category") or "").rstrip("·").strip()
+    return Details(_clean(str(data.get("summary") or "")), category, str(data.get("address") or ""))
+
+
+def _ttl(cid: str) -> float:
+    """Seconds until a place's details are looked up again; spread over 30 days so refreshes trickle in."""
+    try:
+        spread = int(cid) % 30
+    except ValueError:
+        spread = 0
+    return (DETAILS_TTL_DAYS + spread) * DAY
+
+
+def fetch(cid: str, moli: Path, timeout: float = 45) -> Details | None:
+    """Cached details for a place. Details are refreshed after 90–120 days; places with none are retried
+    weekly. If a refresh fails, the last good details are kept."""
+    now = time.time()
+    hit = _cache.get(cid)
+    old = None
+    if hit and hit.get("v") == CACHE_VERSION:
+        if "t" not in hit:                     # cached before timestamps existed: count it as fresh
+            hit = {**hit, "t": now}
+            _cache.set(cid, hit)
+        age = now - hit["t"]
+        if hit.get("miss"):
+            if age < MISS_RETRY_DAYS * DAY:
+                return None
+        else:
+            old = Details(hit["description"], hit["category"], hit["address"])
+            if age < _ttl(cid):
+                return old
+    d = _lookup(cid, moli, timeout)
+    with _stats_lock:
+        _stats["ok" if d else "miss"] += 1
+    if d:
+        _cache.set(cid, {"v": CACHE_VERSION, "t": now, **d.__dict__})
+        return d
+    if old:
+        # keep the last good details and try again in a week
+        _cache.set(cid, {**hit, "t": now - _ttl(cid) + MISS_RETRY_DAYS * DAY})
+        return old
+    _cache.set(cid, {"v": CACHE_VERSION, "t": now, "miss": True})
+    return None
+
+
+def take_stats() -> tuple[int, int]:
+    """(found, not found) for live lookups since the last call, then resets the counts."""
+    with _stats_lock:
+        r = (_stats["ok"], _stats["miss"])
+        _stats["ok"] = _stats["miss"] = 0
+    return r
+
+
+def reload():
+    _cache.reload()
 
 
 def save():
