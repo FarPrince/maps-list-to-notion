@@ -78,7 +78,9 @@ def resolve_list_id(link: str) -> str:
     if m:
         return m.group(1)
     final = link
-    if "goo.gl" in urllib.parse.urlsplit(link).netloc:
+    parts = urllib.parse.urlsplit(link)
+    host = (parts.hostname or "").lower()
+    if parts.scheme in ("http", "https") and (host == "goo.gl" or host.endswith(".goo.gl")):
         # Follow the redirect without downloading the (large) Maps page.
         req = urllib.request.Request(link, headers={"User-Agent": UA}, method="HEAD")
         with urllib.request.urlopen(req, timeout=30) as r:

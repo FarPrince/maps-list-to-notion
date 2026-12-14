@@ -158,7 +158,7 @@ def fetch(cid: str, moli: Path, timeout: float = 45) -> Details | None:
             if age < MISS_RETRY_DAYS * DAY:
                 return None
         else:
-            old = Details(hit["description"], hit["category"], hit["address"])
+            old = Details(hit.get("description", ""), hit.get("category", ""), hit.get("address", ""))
             if age < _ttl(cid):
                 return old
     d = _lookup(cid, moli, timeout)

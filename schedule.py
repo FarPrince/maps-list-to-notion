@@ -107,6 +107,11 @@ def available() -> bool:
     return shutil.which("systemctl") is not None
 
 
+def _unit_path(p) -> str:
+    """A path for a unit file: systemd reads % as a specifier and \\ and " as escapes."""
+    return str(p).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+
+
 def install(cfg: Config) -> str:
     """Writes or removes the timer to match the config. Returns a short status for the UI."""
     service, timer = UNIT_DIR / f"{UNIT}.service", UNIT_DIR / f"{UNIT}.timer"
@@ -124,7 +129,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart="{sys.executable}" "{APP}" --auto
+ExecStart="{_unit_path(sys.executable)}" "{_unit_path(APP)}" --auto
 Nice=10
 IOSchedulingClass=idle
 TimeoutStartSec=2h

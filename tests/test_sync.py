@@ -374,5 +374,17 @@ class ScheduleTest(unittest.TestCase):
                 s.run(dry=True)
 
 
+class HardeningTest(unittest.TestCase):
+    def test_only_real_goo_gl_hosts_are_followed(self):
+        with mock.patch.object(maps.urllib.request, "urlopen") as op:
+            for bad in ("https://goo.gl.evil.example/x", "https://evilgoo.gl/x", "file://goo.gl/etc/passwd"):
+                with self.assertRaises(maps.MapsError):
+                    maps.resolve_list_id(bad)
+            op.assert_not_called()
+
+    def test_unit_paths_are_escaped(self):
+        self.assertEqual(schedule._unit_path('/a%b"c\\d'), '/a%%b\\"c\\\\d')
+
+
 if __name__ == "__main__":
     unittest.main()

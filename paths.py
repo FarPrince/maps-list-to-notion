@@ -10,3 +10,4 @@ BIN_DIR = DATA_DIR / "bin"
 
 for d in (CONFIG_DIR, CACHE_DIR, BIN_DIR):
     d.mkdir(parents=True, exist_ok=True)
+CONFIG_DIR.chmod(0o700)     # holds the Notion token when there's no keyring

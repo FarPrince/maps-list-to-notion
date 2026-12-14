@@ -1,4 +1,5 @@
 """A small JSON file cache, safe to use from worker threads."""
+import contextlib
 import json
 import os
 import tempfile
@@ -40,8 +41,6 @@ class JsonCache:
                 f.write(text)
             os.replace(tmp, self.path)
         except BaseException:
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(tmp)
-            except OSError:
-                pass
             raise
