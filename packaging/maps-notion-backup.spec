@@ -3,7 +3,7 @@ Version:        %{?app_version}%{!?app_version:1.0.0}
 Release:        1%{?dist}
 Summary:        Back up Google Maps saved lists into a Notion database
 # The app itself has no license file yet; the bundled Material Icons font is Apache-2.0.
-License:        LicenseRef-Unspecified AND Apache-2.0
+License:        GPL-3.0-or-later AND Apache-2.0
 URL:            https://github.com/FarPrince/maps-list-to-notion
 Source0:        %{name}-%{version}.tar.gz
 BuildArch:      noarch

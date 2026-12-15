@@ -106,4 +106,4 @@ QT_QPA_PLATFORM=offscreen python3 app.py --screenshot /tmp/shot   # screenshots 
 
 ## License
 
-No license has been chosen yet. The bundled Material Icons Round font is Apache 2.0.
+GPL-3.0-or-later. See [LICENSE](LICENSE). The bundled Material Icons Round font is Apache 2.0.
