@@ -5,7 +5,9 @@ but the list must be shared (anyone with the link).
 """
 from __future__ import annotations
 
+import http.client
 import json
+import socket
 import re
 import sys
 import time
@@ -67,6 +69,31 @@ class MapsList:
     places: list[Place]
 
 
+class _IPv4Connection(http.client.HTTPSConnection):
+    """HTTPS over IPv4 only. Google sometimes blocks a whole IPv6 range ("unusual traffic", HTTP 429)
+    while IPv4 from the same machine works fine."""
+
+    def connect(self):
+        last = OSError("no IPv4 address")
+        for *_, addr in socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM):
+            try:
+                sock = socket.create_connection(addr, self.timeout, self.source_address)
+            except OSError as e:
+                last = e
+                continue
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+            return
+        raise last
+
+
+class _IPv4Handler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_IPv4Connection, req)
+
+
+_ipv4_opener = urllib.request.build_opener(_IPv4Handler)
+
+
 def _get(url: str, timeout: float = 30) -> tuple[str, str]:
     """GET with browser-like headers. Google answers 429 when it thinks traffic is automated or too
     frequent, so those (and 503) are retried a few times, honouring Retry-After."""
@@ -77,12 +104,16 @@ def _get(url: str, timeout: float = 30) -> tuple[str, str]:
         "Referer": "https://www.google.com/maps",
         "Cookie": CONSENT_COOKIE,
     }
+    open_url = urllib.request.urlopen
     for attempt in range(len(RETRY_WAITS) + 1):
         req = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with open_url(req, timeout=timeout) as r:
                 return r.geturl(), r.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
+            if e.code == 429 and open_url is urllib.request.urlopen:
+                open_url = _ipv4_opener.open      # maybe only our IPv6 range is blocked: retry over IPv4
+                continue
             if e.code not in (429, 503) or attempt == len(RETRY_WAITS):
                 if e.code == 429:
                     raise MapsError("Google is rate-limiting this connection (HTTP 429). "
