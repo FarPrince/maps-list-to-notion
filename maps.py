@@ -5,9 +5,13 @@ but the list must be shared (anyone with the link).
 """
 from __future__ import annotations
 
+import http.client
 import json
+import socket
 import re
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -16,6 +20,8 @@ UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chr
 LIST_URL = ("https://www.google.com/maps/preview/entitylist/getlist?authuser=0&hl=en&gl=us"
             "&pb=!1m4!1s{id}!2e1!3m1!1e1!2e2!3e2!4i{limit}!16b1")
 LIMIT = 5000
+CONSENT_COOKIE = "SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg"   # same "accepted" cookie place_details uses
+RETRY_WAITS = (5, 15, 40)     # seconds to wait after a 429/503 before trying again
 
 
 class MapsError(Exception):
@@ -63,10 +69,62 @@ class MapsList:
     places: list[Place]
 
 
+class _IPv4Connection(http.client.HTTPSConnection):
+    """HTTPS over IPv4 only. Google sometimes blocks a whole IPv6 range ("unusual traffic", HTTP 429)
+    while IPv4 from the same machine works fine."""
+
+    def connect(self):
+        last = OSError("no IPv4 address")
+        for *_, addr in socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM):
+            try:
+                sock = socket.create_connection(addr, self.timeout, self.source_address)
+            except OSError as e:
+                last = e
+                continue
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+            return
+        raise last
+
+
+class _IPv4Handler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_IPv4Connection, req)
+
+
+_ipv4_opener = urllib.request.build_opener(_IPv4Handler)
+
+
 def _get(url: str, timeout: float = 30) -> tuple[str, str]:
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en-US,en"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.geturl(), r.read().decode("utf-8", "replace")
+    """GET with browser-like headers. Google answers 429 when it thinks traffic is automated or too
+    frequent, so those (and 503) are retried a few times, honouring Retry-After."""
+    headers = {
+        "User-Agent": UA,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.google.com/maps",
+        "Cookie": CONSENT_COOKIE,
+    }
+    open_url = urllib.request.urlopen
+    for attempt in range(len(RETRY_WAITS) + 1):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with open_url(req, timeout=timeout) as r:
+                return r.geturl(), r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and open_url is urllib.request.urlopen:
+                open_url = _ipv4_opener.open      # maybe only our IPv6 range is blocked: retry over IPv4
+                continue
+            if e.code not in (429, 503) or attempt == len(RETRY_WAITS):
+                if e.code == 429:
+                    raise MapsError("Google is rate-limiting this connection (HTTP 429). "
+                                    "Wait a while, or try another network, then sync again.") from e
+                raise
+            try:
+                wait = min(float(e.headers.get("Retry-After", "")), 120)
+            except ValueError:
+                wait = RETRY_WAITS[attempt]
+            time.sleep(max(wait, RETRY_WAITS[attempt]))
+    raise MapsError("unreachable")
 
 
 def resolve_list_id(link: str) -> str:
