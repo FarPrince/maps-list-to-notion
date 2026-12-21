@@ -73,6 +73,8 @@ class Syncer:
         all_ok = True
         for i, entry in enumerate(self.cfg.lists):
             self._check()
+            if i:
+                time.sleep(2)      # space the requests out; Google rate-limits bursts
             self.progress(f"Reading list {i + 1} of {len(self.cfg.lists)}", -1)
             try:
                 ml = maps.fetch_list(entry.url, entry.id or None)

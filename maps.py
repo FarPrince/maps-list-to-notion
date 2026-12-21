@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import re
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -16,6 +18,8 @@ UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chr
 LIST_URL = ("https://www.google.com/maps/preview/entitylist/getlist?authuser=0&hl=en&gl=us"
             "&pb=!1m4!1s{id}!2e1!3m1!1e1!2e2!3e2!4i{limit}!16b1")
 LIMIT = 5000
+CONSENT_COOKIE = "SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg"   # same "accepted" cookie place_details uses
+RETRY_WAITS = (5, 15, 40)     # seconds to wait after a 429/503 before trying again
 
 
 class MapsError(Exception):
@@ -64,9 +68,32 @@ class MapsList:
 
 
 def _get(url: str, timeout: float = 30) -> tuple[str, str]:
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en-US,en"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.geturl(), r.read().decode("utf-8", "replace")
+    """GET with browser-like headers. Google answers 429 when it thinks traffic is automated or too
+    frequent, so those (and 503) are retried a few times, honouring Retry-After."""
+    headers = {
+        "User-Agent": UA,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.google.com/maps",
+        "Cookie": CONSENT_COOKIE,
+    }
+    for attempt in range(len(RETRY_WAITS) + 1):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.geturl(), r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 503) or attempt == len(RETRY_WAITS):
+                if e.code == 429:
+                    raise MapsError("Google is rate-limiting this connection (HTTP 429). "
+                                    "Wait a while, or try another network, then sync again.") from e
+                raise
+            try:
+                wait = min(float(e.headers.get("Retry-After", "")), 120)
+            except ValueError:
+                wait = RETRY_WAITS[attempt]
+            time.sleep(max(wait, RETRY_WAITS[attempt]))
+    raise MapsError("unreachable")
 
 
 def resolve_list_id(link: str) -> str:
